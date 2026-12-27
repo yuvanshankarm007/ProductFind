@@ -44,6 +44,9 @@ Because ProductFind Sentinel uses custom `asyncio` tiers and raw `httpx` calls i
 | `Tier1ScoutSwarm` | `1706ms` (`error`, timeout) | **`1224.8ms`** (`ok`) |
 | `ConciergeBot` (Groq `gpt-oss-20b`) | `4049ms` / `33` chars out | **`1381.2ms`** (`875` tokens, `2,747` chars) |
 | Reasoning Token Overhead | `1,198 / 1,200` tokens (`99.8%`) | **`9–16` tokens** (`-99.2%`) |
+| Grounded E2E Cost (`grounded-e2e-001`) | Ungrounded (`$0.00` / no LLM) | **`$0.00018`** (`768` tokens across `2` calls, `<$0.01` in Sentry UI) |
+
+Across all `after-fix` runs in Sentry (`Dashboards → AI Agents`: [`Overview`](https://yuvan-sf.sentry.io/dashboard/6357806/) · [`Models`](https://yuvan-sf.sentry.io/dashboard/6357801/) · [`Tools`](https://yuvan-sf.sentry.io/dashboard/6357802/)), `openai/gpt-oss-20b` averaged `805–875ms` per LLM call (`3,962` total tokens across `8` token-bearing spans over 24h), with top traced agent activity from `CommunityHivemindAgent` (`27`), `SentinelCoordinator` (`16`), `SentinelConciergeBot` (`14`), `Tier1ScoutSwarm` (`8`), and `PricePredictorAgent` (`8`).
 
 ### 2. What Went Wrong & How I Fixed It
 
