@@ -4,7 +4,7 @@
  * and contextual assistance referencing active search results.
  */
 
-import { showToast } from './state.js';
+import { showToast, store } from './state.js';
 
 let voiceNarrationEnabled = false;
 let isListening = false;
@@ -216,13 +216,18 @@ export function initConciergeBot(onSearchRequest = null) {
         const activeProd = searchInput ? searchInput.value.trim() : null;
 
         try {
+            const contextData = store.lastState
+                ? { final_options: (store.lastState.final_options || []).slice(0, 3) }
+                : null;
             const res = await fetch('/api/chat', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     message: userQuery,
+                    session_id: store.sessionId || 'default',
                     active_query: activeProd,
-                    voice_enabled: voiceNarrationEnabled
+                    voice_enabled: voiceNarrationEnabled,
+                    context_data: contextData
                 })
             });
 

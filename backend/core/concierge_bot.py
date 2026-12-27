@@ -25,6 +25,22 @@ try:
 except ImportError:
     httpx = None
 
+from backend.core.sentry_tracing import (
+    agent_span,
+    chat_span,
+    handoff_span,
+    tool_span,
+    get_groq_model_chain,
+    mark_span_error,
+    record_gemini_response,
+    record_openai_response,
+    record_span_http_failure,
+    record_tool_result,
+    set_span_attr,
+    set_span_messages,
+)
+from sentry_sdk.consts import SPANDATA
+
 logger = logging.getLogger("sentinel.concierge")
 
 
@@ -122,164 +138,324 @@ class SentinelConciergeBot:
         )
     }
 
+    @staticmethod
+    def _build_grounded_prompt(
+        query: str,
+        active_product: Optional[str] = None,
+        state_context: Optional[Dict[str, Any]] = None,
+    ) -> tuple[str, bool]:
+        """Build a grounded user message carrying active search & verified TCO facts."""
+        parts: List[str] = []
+        has_context = False
+        if active_product:
+            has_context = True
+            parts.append(f"Active Product: {active_product}")
+        if isinstance(state_context, dict) and state_context:
+            options = state_context.get("final_options") or []
+            if isinstance(options, list) and options:
+                has_context = True
+                summaries = []
+                for opt in options[:3]:
+                    if not isinstance(opt, dict):
+                        continue
+                    listing = opt.get("listing") or {}
+                    warranty = opt.get("warranty") or {}
+                    curr = opt.get("display_currency") or listing.get("currency") or "USD"
+                    summaries.append(
+                        f"- Rank {opt.get('rank', '?')} ({opt.get('recommendation_tier', 'OPTION')}): "
+                        f"{listing.get('merchant', 'Merchant')} | "
+                        f"Title={listing.get('product_title', 'Item')} | "
+                        f"Outlay={curr} {opt.get('converted_cash_outlay', listing.get('base_price', 'N/A'))} | "
+                        f"RiskAdjustedTCO={curr} {opt.get('risk_adjusted_tco', 'N/A')} | "
+                        f"WarrantyMonths={warranty.get('oem_warranty_months', 'N/A')}"
+                    )
+                if summaries:
+                    parts.append("Verified Swarm Blackboard Options:\n" + "\n".join(summaries))
+        if parts:
+            parts.append(
+                "Grounding rule: Cite only prices, merchants, and warranty terms from the verified context above "
+                "or general consumer guidance; never invent URLs or exact prices not present in context."
+            )
+            parts.append(f"User Question: {query}")
+            return "\n\n".join(parts), True
+        return query, False
+
     @classmethod
-    def _call_live_api(cls, query: str, active_product: Optional[str] = None) -> Optional[ChatResponse]:
+    def _call_live_api(
+        cls,
+        query: str,
+        active_product: Optional[str] = None,
+        state_context: Optional[Dict[str, Any]] = None,
+        session_id: Optional[str] = None,
+    ) -> Optional[ChatResponse]:
         """Attempts to call live LLM APIs (Gemini, OpenAI, Groq) if credentials exist."""
         if not httpx:
             return None
 
+        grounded_prompt, has_context = cls._build_grounded_prompt(query, active_product, state_context)
+
         # 1. Google Gemini API (Gemini 1.5 Flash / 2.0 Flash)
         gemini_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
         if gemini_key:
-            try:
-                endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={gemini_key}"
-                sys_instruct = (
-                    "You are Sentinel AI Concierge for ProductFind, an authoritative e-commerce shopping and deal arbitration assistant. "
-                    "Provide concrete product recommendations, verified market prices in INR or USD, key hardware specifications, and buyer safety advice "
-                    "(Doorstep Open-Box OTP inspection, PayPal 180-day Section 13 protection, TCO vs sticker price). "
-                    "Keep answers concise, direct, and formatted in clean markdown bullet points. Do not give vague responses."
-                )
-                payload = {
-                    "contents": [{
-                        "parts": [{"text": f"{sys_instruct}\n\nUser Question: {query}\nActive Search: {active_product or 'None'}"}]
-                    }],
-                    "generationConfig": {"temperature": 0.3, "maxOutputTokens": 600}
-                }
-                with httpx.Client(timeout=4.0) as client:
-                    resp = client.post(endpoint, json=payload, headers={"Content-Type": "application/json"})
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        candidates = data.get("candidates", [])
-                        if candidates:
-                            reply_text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-                            if reply_text and len(reply_text.strip()) > 20:
-                                return ChatResponse(
-                                    status="success",
-                                    reply=reply_text.strip(),
-                                    voice_text="",
-                                    intent="LIVE_AI_GENERATION",
-                                    suggestions=[f"Search '{query}'", "Explain Open-Box OTP Delivery", "Verify Warranty Coverage"]
-                                )
-            except Exception as e:
-                logger.debug(f"Gemini API call skipped: {e}")
+            gemini_model = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
+            sys_instruct = (
+                "You are Sentinel AI Concierge for ProductFind, an authoritative e-commerce shopping and deal arbitration assistant. "
+                "Provide concrete product recommendations, verified market prices in INR or USD, key hardware specifications, and buyer safety advice "
+                "(Doorstep Open-Box OTP inspection, PayPal 180-day Section 13 protection, TCO vs sticker price). "
+                "Keep answers concise, direct, and formatted in clean markdown bullet points. Do not give vague responses."
+            )
+            with chat_span(
+                "google_genai",
+                gemini_model,
+                agent_name="SentinelConciergeBot",
+                input_messages=[{"role": "user", "content": grounded_prompt}],
+                system_instructions=sys_instruct,
+                temperature=0.3,
+                max_tokens=600,
+                conversation_id=session_id,
+            ) as span:
+                set_span_attr(span, "sentinel.grounded_context_present", has_context)
+                try:
+                    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent?key={gemini_key}"
+                    payload = {
+                        "contents": [{
+                            "parts": [{"text": f"{sys_instruct}\n\n{grounded_prompt}"}]
+                        }],
+                        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 600}
+                    }
+                    with httpx.Client(timeout=4.0) as client:
+                        resp = client.post(endpoint, json=payload, headers={"Content-Type": "application/json"})
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            candidates = data.get("candidates", [])
+                            if candidates:
+                                reply_text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                                if reply_text and len(reply_text.strip()) > 20:
+                                    record_gemini_response(span, data, reply_text.strip(), gemini_model)
+                                    return ChatResponse(
+                                        status="success",
+                                        reply=reply_text.strip(),
+                                        voice_text="",
+                                        intent="LIVE_AI_GENERATION",
+                                        suggestions=[f"Search '{query}'", "Explain Open-Box OTP Delivery", "Verify Warranty Coverage"]
+                                    )
+                        else:
+                            record_span_http_failure(span, resp.status_code, resp.text)
+                except Exception as e:
+                    mark_span_error(span, e)
+                    logger.debug(f"Gemini API call skipped: {e}")
 
         # 2. OpenAI API
         openai_key = os.getenv("OPENAI_API_KEY")
         if openai_key:
-            try:
-                headers = {"Authorization": f"Bearer {openai_key}", "Content-Type": "application/json"}
-                payload = {
-                    "model": "gpt-4o-mini",
-                    "messages": [
-                        {"role": "system", "content": "You are Sentinel AI Concierge for ProductFind. Give concise e-commerce advice with exact prices, specs, and Open-Box OTP safety."},
-                        {"role": "user", "content": query}
-                    ],
-                    "max_tokens": 400
-                }
-                with httpx.Client(timeout=4.0) as client:
-                    resp = client.post("https://api.openai.com/v1/chat/completions", json=payload, headers=headers)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        reply_text = data["choices"][0]["message"]["content"]
-                        return ChatResponse(
-                            status="success",
-                            reply=reply_text.strip(),
-                            voice_text="",
-                            intent="LIVE_AI_GENERATION",
-                            suggestions=[f"Search '{query}'", "Check Open-Box OTP Delivery", "Check Seller Trust Rating"]
-                        )
-            except Exception as e:
-                logger.debug(f"OpenAI API call skipped: {e}")
+            openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+            sys_prompt = "You are Sentinel AI Concierge for ProductFind. Give concise e-commerce advice grounded in verified context, specs, and Open-Box OTP safety."
+            with chat_span(
+                "openai",
+                openai_model,
+                agent_name="SentinelConciergeBot",
+                input_messages=[{"role": "user", "content": grounded_prompt}],
+                system_instructions=sys_prompt,
+                max_tokens=400,
+                conversation_id=session_id,
+            ) as span:
+                set_span_attr(span, "sentinel.grounded_context_present", has_context)
+                try:
+                    headers = {"Authorization": f"Bearer {openai_key}", "Content-Type": "application/json"}
+                    payload = {
+                        "model": openai_model,
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": grounded_prompt}
+                        ],
+                        "max_tokens": 400
+                    }
+                    with httpx.Client(timeout=4.0) as client:
+                        resp = client.post("https://api.openai.com/v1/chat/completions", json=payload, headers=headers)
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            reply_text = data["choices"][0]["message"]["content"]
+                            record_openai_response(span, data, reply_text.strip(), openai_model)
+                            return ChatResponse(
+                                status="success",
+                                reply=reply_text.strip(),
+                                voice_text="",
+                                intent="LIVE_AI_GENERATION",
+                                suggestions=[f"Search '{query}'", "Check Open-Box OTP Delivery", "Check Seller Trust Rating"]
+                            )
+                        else:
+                            record_span_http_failure(span, resp.status_code, resp.text)
+                except Exception as e:
+                    mark_span_error(span, e)
+                    logger.debug(f"OpenAI API call skipped: {e}")
 
-        # 3. Groq API
+        # 3. Groq API (with automatic fallback on 429 rate-limit / 5xx)
         groq_key = os.getenv("GROQ_API_KEY")
         if groq_key:
-            try:
-                headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
-                payload = {
-                    "model": "llama-3.1-8b-instant",
-                    "messages": [
-                        {"role": "system", "content": "You are Sentinel AI Concierge for ProductFind. Give concise e-commerce advice with exact prices, specs, and Open-Box OTP safety."},
-                        {"role": "user", "content": query}
-                    ],
-                    "max_tokens": 400
-                }
-                with httpx.Client(timeout=4.0) as client:
-                    resp = client.post("https://api.groq.com/openai/v1/chat/completions", json=payload, headers=headers)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        reply_text = data["choices"][0]["message"]["content"]
-                        return ChatResponse(
-                            status="success",
-                            reply=reply_text.strip(),
-                            voice_text="",
-                            intent="LIVE_AI_GENERATION",
-                            suggestions=[f"Search '{query}'", "Check Open-Box OTP Delivery", "Check Seller Trust Rating"]
-                        )
-            except Exception as e:
-                logger.debug(f"Groq API call skipped: {e}")
+            groq_max_tokens = int(os.getenv("GROQ_MAX_TOKENS", "1200"))
+            reasoning_effort = os.getenv("GROQ_REASONING_EFFORT", "low")
+            sys_prompt = "You are Sentinel AI Concierge for ProductFind. Give concise e-commerce advice grounded in verified context, specs, and Open-Box OTP safety."
+            headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
+            model_chain = get_groq_model_chain()
+            for idx, groq_model in enumerate(model_chain):
+                with chat_span(
+                    "groq",
+                    groq_model,
+                    agent_name="SentinelConciergeBot",
+                    input_messages=[{"role": "user", "content": grounded_prompt}],
+                    system_instructions=sys_prompt,
+                    max_tokens=groq_max_tokens,
+                    conversation_id=session_id,
+                ) as span:
+                    set_span_attr(span, "sentinel.grounded_context_present", has_context)
+                    try:
+                        payload: Dict[str, Any] = {
+                            "model": groq_model,
+                            "messages": [
+                                {"role": "system", "content": sys_prompt},
+                                {"role": "user", "content": grounded_prompt}
+                            ],
+                            "max_tokens": groq_max_tokens,
+                        }
+                        if "gpt-oss" in groq_model:
+                            payload["reasoning_effort"] = reasoning_effort
+                            set_span_attr(span, SPANDATA.GEN_AI_REQUEST_REASONING_LEVEL, reasoning_effort)
+                        with httpx.Client(timeout=6.0) as client:
+                            resp = client.post("https://api.groq.com/openai/v1/chat/completions", json=payload, headers=headers)
+                            if resp.status_code == 200:
+                                data = resp.json()
+                                reply_text = (data["choices"][0]["message"].get("content") or "").strip()
+                                record_openai_response(span, data, reply_text, groq_model)
+                                if reply_text:
+                                    return ChatResponse(
+                                        status="success",
+                                        reply=reply_text,
+                                        voice_text="",
+                                        intent="LIVE_AI_GENERATION",
+                                        suggestions=[f"Search '{query}'", "Check Open-Box OTP Delivery", "Check Seller Trust Rating"]
+                                    )
+                            else:
+                                record_span_http_failure(span, resp.status_code, resp.text)
+                                if resp.status_code in (429, 502, 503, 504) and idx + 1 < len(model_chain):
+                                    with handoff_span(groq_model, model_chain[idx + 1], reason=f"HTTP {resp.status_code} rate limit/transient fallback"):
+                                        pass
+                                    continue
+                    except Exception as e:
+                        mark_span_error(span, e)
+                        logger.debug(f"Groq API call skipped ({groq_model}): {e}")
+                    break
 
         return None
 
     @classmethod
-    def answer_query(cls, query: str, active_product: Optional[str] = None, state_context: Optional[Dict[str, Any]] = None) -> ChatResponse:
+    def answer_query(
+        cls,
+        query: str,
+        active_product: Optional[str] = None,
+        state_context: Optional[Dict[str, Any]] = None,
+        session_id: Optional[str] = None,
+    ) -> ChatResponse:
+        with agent_span(
+            "SentinelConciergeBot",
+            conversation_id=session_id,
+            input_messages=[{"role": "user", "content": query}],
+            extra_data={"sentinel.active_product": active_product or ""},
+        ) as a_span:
+            res = cls._answer_query_impl(
+                query=query,
+                active_product=active_product,
+                state_context=state_context,
+                session_id=session_id,
+            )
+            set_span_attr(a_span, "sentinel.concierge.intent", res.intent)
+            set_span_messages(a_span, SPANDATA.GEN_AI_OUTPUT_MESSAGES, [{"role": "assistant", "content": res.reply}])
+            return res
+
+    @classmethod
+    def _answer_query_impl(
+        cls,
+        query: str,
+        active_product: Optional[str] = None,
+        state_context: Optional[Dict[str, Any]] = None,
+        session_id: Optional[str] = None,
+    ) -> ChatResponse:
         q_low = (query or "").lower().strip()
         active = active_product or "your searched hardware"
+
+        # If caller supplied live verified blackboard options and asks about those options/deals,
+        # ground the live LLM response directly in state_context before falling back to static FAQs.
+        has_live_blackboard = isinstance(state_context, dict) and bool(state_context.get("final_options"))
+        if has_live_blackboard and any(k in q_low for k in ["option", "deal", "top", "rank", "summarize", "summary", "this", "winner"]):
+            live_res = cls._call_live_api(query, active_product, state_context=state_context, session_id=session_id)
+            if live_res:
+                return live_res
 
         # Check explicit doubts & FAQs first (ensures 100% deterministic SLA for critical dispute / TCO questions)
         # 1. Open box & delivery inspection doubts
         if any(k in q_low for k in ["open box", "openbox", "otp", "delivery inspection", "unboxing", "safe delivery", "doorstep"]):
-            return ChatResponse(
-                reply=cls.KNOWLEDGE_BASE["open_box"],
-                voice_text="Doorstep Open Box delivery allows you to inspect the physical hardware and seals before sharing the OTP.",
-                intent="OPEN_BOX_VERIFICATION",
-                suggestions=["Is Cash on Delivery safe?", "Explain Risk-Adjusted TCO", "How to file a PayPal dispute?"]
-            )
+            with tool_span("concierge_knowledge_base", agent_name="SentinelConciergeBot", arguments={"topic": "open_box"}) as t_span:
+                record_tool_result(t_span, {"intent": "OPEN_BOX_VERIFICATION"})
+                return ChatResponse(
+                    reply=cls.KNOWLEDGE_BASE["open_box"],
+                    voice_text="Doorstep Open Box delivery allows you to inspect the physical hardware and seals before sharing the OTP.",
+                    intent="OPEN_BOX_VERIFICATION",
+                    suggestions=["Is Cash on Delivery safe?", "Explain Risk-Adjusted TCO", "How to file a PayPal dispute?"]
+                )
 
         # 2. Total Cost of Ownership (TCO) doubts
         if any(k in q_low for k in ["tco", "risk adjusted", "true cost", "why cheaper", "why more expensive", "formula", "calculation"]):
-            return ChatResponse(
-                reply=cls.KNOWLEDGE_BASE["tco"],
-                voice_text="Risk Adjusted Total Cost of Ownership factors in shipping, customs, OEM warranty valuation, and merchant trust penalties.",
-                intent="TCO_CALCULATION",
-                suggestions=["What does ADP warranty cover?", "Why is PayPal recommended?", "Are renewed products reliable?"]
-            )
+            with tool_span("concierge_knowledge_base", agent_name="SentinelConciergeBot", arguments={"topic": "tco"}) as t_span:
+                record_tool_result(t_span, {"intent": "TCO_CALCULATION"})
+                return ChatResponse(
+                    reply=cls.KNOWLEDGE_BASE["tco"],
+                    voice_text="Risk Adjusted Total Cost of Ownership factors in shipping, customs, OEM warranty valuation, and merchant trust penalties.",
+                    intent="TCO_CALCULATION",
+                    suggestions=["What does ADP warranty cover?", "Why is PayPal recommended?", "Are renewed products reliable?"]
+                )
 
         # 3. PayPal Buyer Protection & Disputes
         if any(k in q_low for k in ["paypal", "section 13", "dispute", "escrow", "buyer protection", "refund", "counterfeit"]):
-            return ChatResponse(
-                reply=cls.KNOWLEDGE_BASE["paypal_protection"],
-                voice_text="PayPal Section 13 protection gives you 180 days of escrow coverage with automatic PDF dispute generation.",
-                intent="PAYPAL_PROTECTION",
-                suggestions=["Download Section 13 PDF dossier", "Can I pay in 4 bi-weekly installments?", "Check merchant trust index"]
-            )
+            with tool_span("concierge_knowledge_base", agent_name="SentinelConciergeBot", arguments={"topic": "paypal_protection"}) as t_span:
+                record_tool_result(t_span, {"intent": "PAYPAL_PROTECTION"})
+                return ChatResponse(
+                    reply=cls.KNOWLEDGE_BASE["paypal_protection"],
+                    voice_text="PayPal Section 13 protection gives you 180 days of escrow coverage with automatic PDF dispute generation.",
+                    intent="PAYPAL_PROTECTION",
+                    suggestions=["Download Section 13 PDF dossier", "Can I pay in 4 bi-weekly installments?", "Check merchant trust index"]
+                )
 
         # 4. Cash on Delivery (COD) doubts
         if any(k in q_low for k in ["cod", "cash on delivery", "pay cash", "upi at doorstep", "doorstep payment"]):
-            return ChatResponse(
-                reply=cls.KNOWLEDGE_BASE["cod_safety"],
-                voice_text="Cash on Delivery is available across verified domestic merchants with doorstep UPI or cash payment.",
-                intent="COD_INQUIRY",
-                suggestions=["What is Open Box OTP delivery?", "Which deals have COD?", "How does cart-split knapsack work?"]
-            )
+            with tool_span("concierge_knowledge_base", agent_name="SentinelConciergeBot", arguments={"topic": "cod_safety"}) as t_span:
+                record_tool_result(t_span, {"intent": "COD_INQUIRY"})
+                return ChatResponse(
+                    reply=cls.KNOWLEDGE_BASE["cod_safety"],
+                    voice_text="Cash on Delivery is available across verified domestic merchants with doorstep UPI or cash payment.",
+                    intent="COD_INQUIRY",
+                    suggestions=["What is Open Box OTP delivery?", "Which deals have COD?", "How does cart-split knapsack work?"]
+                )
 
         # 5. Price Prediction & Timing
         if any(k in q_low for k in ["price drop", "wait or buy", "predict", "cheaper later", "price trend", "history", "sale"]):
-            return ChatResponse(
-                reply=cls.KNOWLEDGE_BASE["price_history"],
-                voice_text="Our neural price analytics tracks 90-day market volatility to recommend whether to buy now or wait.",
-                intent="PRICE_PREDICTION",
-                suggestions=["View price trajectory chart", "Explain TCO vs Sticker Outlay", "Find bundle discounts"]
-            )
+            with tool_span("concierge_knowledge_base", agent_name="SentinelConciergeBot", arguments={"topic": "price_history"}) as t_span:
+                record_tool_result(t_span, {"intent": "PRICE_PREDICTION"})
+                return ChatResponse(
+                    reply=cls.KNOWLEDGE_BASE["price_history"],
+                    voice_text="Our neural price analytics tracks 90-day market volatility to recommend whether to buy now or wait.",
+                    intent="PRICE_PREDICTION",
+                    suggestions=["View price trajectory chart", "Explain TCO vs Sticker Outlay", "Find bundle discounts"]
+                )
 
         # 6. Bundle & Knapsack Arbitrage
         if any(k in q_low for k in ["bundle", "bulk", "knapsack", "cart split", "multi-item", "split cart", "wfh setup", "save money"]):
-            return ChatResponse(
-                reply=cls.KNOWLEDGE_BASE["bundle_arbitrage"],
-                voice_text="Combinatorial knapsack cart-splitting identifies individual items across Amazon, Flipkart, and OEM Direct.",
-                intent="BUNDLE_ARBITRAGE",
-                suggestions=["Try WFH Setup under ₹50,000", "Try Gaming Rig Peripherals", "What is PayPal Section 13?"]
-            )
+            with tool_span("concierge_knowledge_base", agent_name="SentinelConciergeBot", arguments={"topic": "bundle_arbitrage"}) as t_span:
+                record_tool_result(t_span, {"intent": "BUNDLE_ARBITRAGE"})
+                return ChatResponse(
+                    reply=cls.KNOWLEDGE_BASE["bundle_arbitrage"],
+                    voice_text="Combinatorial knapsack cart-splitting identifies individual items across Amazon, Flipkart, and OEM Direct.",
+                    intent="BUNDLE_ARBITRAGE",
+                    suggestions=["Try WFH Setup under ₹50,000", "Try Gaming Rig Peripherals", "What is PayPal Section 13?"]
+                )
 
         # 7. Comparison for active product
         if any(k in q_low for k in ["which deal", "what should i buy", "difference", "compare"]) and ("printer" in q_low or "sony" in q_low or "epson" in q_low or "macbook" in q_low or "dell" in q_low):
@@ -296,7 +472,7 @@ class SentinelConciergeBot:
             )
 
         # Try Live LLM API if key is connected
-        live_res = cls._call_live_api(query, active_product)
+        live_res = cls._call_live_api(query, active_product, state_context=state_context, session_id=session_id)
         if live_res:
             return live_res
 
@@ -304,9 +480,12 @@ class SentinelConciergeBot:
         budget = parse_budget_inr(q_low)
         is_iphone = any(k in q_low for k in ["iphone", "apple phone", "ios"])
         is_laptop = any(k in q_low for k in ["laptop", "laptops", "notebook", "notebooks", "vivobook", "ideapad", "thinkpad", "macbook", "pc"])
-        is_phone = any(k in q_low for k in ["phone", "smartphone", "mobile", "5g", "android", "samsung", "oneplus", "pixel", "redmi", "realme", "poco", "moto", "vivo", "oppo"])
-        is_monitor = any(k in q_low for k in ["monitor", "display", "screen", "4k monitor", "ultrasharp", "ultrafine", "gaming monitor"])
         is_audio = any(k in q_low for k in ["headphone", "headphones", "earbuds", "tws", "airpods", "buds", "anc", "wh-1000", "soundbar"])
+        is_phone = not is_audio and any(
+            re.search(r'\b' + re.escape(k) + r'\b', q_low)
+            for k in ["phone", "smartphone", "mobile", "5g", "android", "samsung", "oneplus", "pixel", "redmi", "realme", "poco", "moto", "vivo", "oppo"]
+        )
+        is_monitor = any(k in q_low for k in ["monitor", "display", "screen", "4k monitor", "ultrasharp", "ultrafine", "gaming monitor"])
 
         # Case A: iPhone & Apple Hardware Queries (e.g. "iphone under 1 lakh", "iphone under 50k", "best iphone")
         if is_iphone:

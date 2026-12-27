@@ -22,6 +22,19 @@ import time
 import httpx
 import ssl
 
+from backend.core.sentry_tracing import (
+    agent_span,
+    chat_span,
+    handoff_span,
+    tool_span,
+    get_groq_model_chain,
+    record_gemini_response,
+    record_openai_response,
+    record_span_http_failure,
+    record_tool_result,
+    set_span_attr,
+)
+
 try:
     import certifi
     _FAST_SSL_CTX = ssl.create_default_context(cafile=certifi.where())
@@ -407,7 +420,7 @@ async def fetch_live_community_threads_async(
 async def _synthesize_via_llm_async(
     query: str,
     evidence_lines: List[str],
-    timeout_s: float = 4.0,
+    timeout_s: float = 6.0,
 ) -> Optional[Dict[str, Any]]:
     """
     Optionally synthesize real praises, complaints, and failure modes using Gemini or OpenAI
@@ -415,7 +428,8 @@ async def _synthesize_via_llm_async(
     """
     gemini_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     openai_key = os.getenv("OPENAI_API_KEY")
-    if not gemini_key and not openai_key:
+    groq_key = os.getenv("GROQ_API_KEY")
+    if not gemini_key and not openai_key and not groq_key:
         return None
 
     context_block = "\n".join(f"- {line}" for line in evidence_lines[:6]) or "No external snippets found."
@@ -432,31 +446,89 @@ async def _synthesize_via_llm_async(
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_s)) as client:
             if gemini_key:
                 model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
-                payload = {
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
-                }
-                resp = await client.post(url, json=payload)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    txt = data["candidates"][0]["content"]["parts"][0]["text"]
-                    return json.loads(txt)
+                with chat_span(
+                    "google_genai",
+                    model,
+                    agent_name="CommunityHivemindAgent",
+                    input_messages=[{"role": "user", "content": prompt}],
+                    temperature=0.2,
+                ) as c_span:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+                    payload = {
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+                    }
+                    resp = await client.post(url, json=payload)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        txt = data["candidates"][0]["content"]["parts"][0]["text"]
+                        record_gemini_response(c_span, data, txt, model)
+                        return json.loads(txt)
+                    record_span_http_failure(c_span, resp.status_code, resp.text)
             if openai_key:
                 model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-                resp = await client.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {openai_key}"},
-                    json={
-                        "model": model,
-                        "response_format": {"type": "json_object"},
-                        "temperature": 0.2,
-                        "messages": [{"role": "user", "content": prompt}],
-                    },
-                )
-                if resp.status_code == 200:
-                    txt = resp.json()["choices"][0]["message"]["content"]
-                    return json.loads(txt)
+                with chat_span(
+                    "openai",
+                    model,
+                    agent_name="CommunityHivemindAgent",
+                    input_messages=[{"role": "user", "content": prompt}],
+                    temperature=0.2,
+                ) as c_span:
+                    resp = await client.post(
+                        "https://api.openai.com/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {openai_key}"},
+                        json={
+                            "model": model,
+                            "response_format": {"type": "json_object"},
+                            "temperature": 0.2,
+                            "messages": [{"role": "user", "content": prompt}],
+                        },
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        txt = data["choices"][0]["message"]["content"]
+                        record_openai_response(c_span, data, txt, model)
+                        return json.loads(txt)
+                    record_span_http_failure(c_span, resp.status_code, resp.text)
+            if groq_key:
+                reasoning_effort = os.getenv("GROQ_REASONING_EFFORT", "low")
+                model_chain = get_groq_model_chain()
+                for idx, model in enumerate(model_chain):
+                    with chat_span(
+                        "groq",
+                        model,
+                        agent_name="CommunityHivemindAgent",
+                        input_messages=[{"role": "user", "content": prompt}],
+                        temperature=0.2,
+                        max_tokens=900,
+                    ) as c_span:
+                        groq_payload: Dict[str, Any] = {
+                            "model": model,
+                            "response_format": {"type": "json_object"},
+                            "temperature": 0.2,
+                            "max_tokens": 900,
+                            "messages": [{"role": "user", "content": prompt}],
+                        }
+                        if "gpt-oss" in model:
+                            groq_payload["reasoning_effort"] = reasoning_effort
+                        resp = await client.post(
+                            "https://api.groq.com/openai/v1/chat/completions",
+                            headers={"Authorization": f"Bearer {groq_key}"},
+                            json=groq_payload,
+                        )
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            txt = (data["choices"][0]["message"].get("content") or "").strip()
+                            record_openai_response(c_span, data, txt, model)
+                            if txt:
+                                return json.loads(txt)
+                        else:
+                            record_span_http_failure(c_span, resp.status_code, resp.text)
+                            if resp.status_code in (429, 502, 503, 504) and idx + 1 < len(model_chain):
+                                with handoff_span(model, model_chain[idx + 1], reason=f"HTTP {resp.status_code} rate limit/transient fallback"):
+                                    pass
+                                continue
+                        break
     except Exception as exc:
         logger.debug("Optional consensus LLM synthesis failed cleanly: %s", exc)
     return None
@@ -475,47 +547,66 @@ class RedditConsensusEngine:
         Async entry point combining curated hardware baselines, live HN/Reddit thread discovery,
         and optional Gemini/OpenAI synthesis. Always produces valid working links.
         """
-        live_citations, evidence_lines, live_src = await fetch_live_community_threads_async(query)
-        base = cls.analyze_community_consensus(query, live_citations_override=live_citations)
+        with agent_span(
+            "CommunityHivemindAgent",
+            input_messages=[{"role": "user", "content": query}],
+        ) as a_span:
+            with tool_span(
+                "fetch_community_threads",
+                agent_name="CommunityHivemindAgent",
+                arguments={"query": query},
+            ) as t_span:
+                live_citations, evidence_lines, live_src = await fetch_live_community_threads_async(query)
+                record_tool_result(
+                    t_span,
+                    {"live_src": live_src, "citations_count": len(live_citations)},
+                )
+            base = cls.analyze_community_consensus(query, live_citations_override=live_citations)
 
-        if live_citations:
-            # Blend live citations ahead of fallback search links so users see authentic clickable threads
-            existing_urls = {c.url for c in live_citations}
-            merged_citations = list(live_citations)
-            for c in base.citations:
-                if c.url not in existing_urls and len(merged_citations) < 4:
-                    merged_citations.append(c)
-            base.citations = merged_citations
-            base.source_mode = "live_api"
-            base.threads_analyzed = max(base.threads_analyzed, len(merged_citations) * 8 + 14)
+            if live_citations:
+                # Blend live citations ahead of fallback search links so users see authentic clickable threads
+                existing_urls = {c.url for c in live_citations}
+                merged_citations = list(live_citations)
+                for c in base.citations:
+                    if c.url not in existing_urls and len(merged_citations) < 4:
+                        merged_citations.append(c)
+                base.citations = merged_citations
+                base.source_mode = "live_api"
+                base.threads_analyzed = max(base.threads_analyzed, len(merged_citations) * 8 + 14)
 
-            live_subs = [c.subreddit for c in live_citations if c.subreddit]
-            for s in live_subs:
-                if s not in base.subreddits:
-                    base.subreddits.insert(0, s)
+                live_subs = [c.subreddit for c in live_citations if c.subreddit]
+                for s in live_subs:
+                    if s not in base.subreddits:
+                        base.subreddits.insert(0, s)
 
-        llm_synthesis = await _synthesize_via_llm_async(query, evidence_lines) if (live_citations or os.getenv("GEMINI_API_KEY") or os.getenv("OPENAI_API_KEY")) else None
-        if isinstance(llm_synthesis, dict):
-            try:
-                score = max(40, min(98, int(llm_synthesis.get("sentiment_score", base.sentiment_score))))
-                base.sentiment_score = score
-                base.sentiment_label = str(llm_synthesis.get("sentiment_label") or base.sentiment_label)
-                summary = str(llm_synthesis.get("verdict_summary") or "").strip()
-                if summary:
-                    base.community_verdict = f"{score}% Positive · {summary}"
-                if isinstance(llm_synthesis.get("top_praises"), list) and llm_synthesis["top_praises"]:
-                    base.top_praises = [str(x) for x in llm_synthesis["top_praises"][:4]]
-                if isinstance(llm_synthesis.get("top_complaints"), list) and llm_synthesis["top_complaints"]:
-                    base.top_complaints = [str(x) for x in llm_synthesis["top_complaints"][:3]]
-                if llm_synthesis.get("failure_modes_after_1yr"):
-                    base.failure_modes_after_1yr = str(llm_synthesis["failure_modes_after_1yr"])
-                if isinstance(llm_synthesis.get("bifl_certified"), bool):
-                    base.bifl_certified = llm_synthesis["bifl_certified"]
-                base.source_mode = "live_web_llm"
-            except Exception as exc:
-                logger.debug("LLM synthesis merge failed: %s", exc)
+            llm_synthesis = (
+                await _synthesize_via_llm_async(query, evidence_lines)
+                if (live_citations or os.getenv("GEMINI_API_KEY") or os.getenv("OPENAI_API_KEY") or os.getenv("GROQ_API_KEY"))
+                else None
+            )
+            if isinstance(llm_synthesis, dict):
+                try:
+                    score = max(40, min(98, int(llm_synthesis.get("sentiment_score", base.sentiment_score))))
+                    base.sentiment_score = score
+                    base.sentiment_label = str(llm_synthesis.get("sentiment_label") or base.sentiment_label)
+                    summary = str(llm_synthesis.get("verdict_summary") or "").strip()
+                    if summary:
+                        base.community_verdict = f"{score}% Positive · {summary}"
+                    if isinstance(llm_synthesis.get("top_praises"), list) and llm_synthesis["top_praises"]:
+                        base.top_praises = [str(x) for x in llm_synthesis["top_praises"][:4]]
+                    if isinstance(llm_synthesis.get("top_complaints"), list) and llm_synthesis["top_complaints"]:
+                        base.top_complaints = [str(x) for x in llm_synthesis["top_complaints"][:3]]
+                    if llm_synthesis.get("failure_modes_after_1yr"):
+                        base.failure_modes_after_1yr = str(llm_synthesis["failure_modes_after_1yr"])
+                    if isinstance(llm_synthesis.get("bifl_certified"), bool):
+                        base.bifl_certified = llm_synthesis["bifl_certified"]
+                    base.source_mode = "live_web_llm"
+                except Exception as exc:
+                    logger.debug("LLM synthesis merge failed: %s", exc)
 
-        return base
+            set_span_attr(a_span, "sentinel.consensus.source_mode", base.source_mode)
+            set_span_attr(a_span, "sentinel.consensus.sentiment_score", base.sentiment_score)
+            return base
 
     @classmethod
     def analyze_community_consensus(

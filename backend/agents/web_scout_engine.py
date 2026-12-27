@@ -351,29 +351,42 @@ class LiveWebScoutEngine:
     ) -> Dict[str, Any]:
         """
         Anti-bot stealth browser fetcher returning both status_code and text.
-        Bypasses Cloudflare, Akamai, PerimeterX bot challenges via Chrome 124 TLS fingerprints.
+        Enforces a single shared deadline across curl_cffi + httpx fallback so
+        timeouts cannot stack (e.g. 2s + 2s = 4s).
         """
+        deadline = time.monotonic() + max(0.25, float(timeout))
+
         if HAS_CURL_CFFI and CurlAsyncSession:
+            remaining = deadline - time.monotonic()
+            if remaining > 0.15:
+                try:
+                    async def _do_curl():
+                        async with CurlAsyncSession(impersonate="chrome124", headers=self.headers, timeout=remaining) as session:
+                            if method.upper() == "POST":
+                                r = await session.post(url, data=data, params=params)
+                            else:
+                                r = await session.get(url, params=params)
+                            return {"status_code": r.status_code, "text": r.text, "is_error": False}
+
+                    return await asyncio.wait_for(_do_curl(), timeout=remaining)
+                except Exception:
+                    pass
+
+        # Fallback to standard httpx client only if meaningful deadline budget remains
+        remaining = deadline - time.monotonic()
+        if remaining > 0.25:
             try:
-                async with CurlAsyncSession(impersonate="chrome124", headers=self.headers, timeout=timeout) as session:
-                    if method.upper() == "POST":
-                        r = await session.post(url, data=data, params=params)
-                    else:
-                        r = await session.get(url, params=params)
-                    return {"status_code": r.status_code, "text": r.text, "is_error": False}
+                async def _do_httpx():
+                    async with httpx.AsyncClient(headers=self.headers, timeout=remaining, follow_redirects=True) as client:
+                        if method.upper() == "POST":
+                            r = await client.post(url, data=data, params=params)
+                        else:
+                            r = await client.get(url, params=params)
+                        return {"status_code": r.status_code, "text": r.text, "is_error": False}
+
+                return await asyncio.wait_for(_do_httpx(), timeout=remaining)
             except Exception:
                 pass
-
-        # Fallback to standard httpx client
-        try:
-            async with httpx.AsyncClient(headers=self.headers, timeout=timeout, follow_redirects=True) as client:
-                if method.upper() == "POST":
-                    r = await client.post(url, data=data, params=params)
-                else:
-                    r = await client.get(url, params=params)
-                return {"status_code": r.status_code, "text": r.text, "is_error": False}
-        except Exception:
-            pass
 
         return {"status_code": 0, "text": None, "is_error": True}
 
@@ -2190,18 +2203,24 @@ class LiveWebScoutEngine:
         else:
             scrape_query = query
 
+        from ..core.sentry_tracing import spawn_isolated_task
+
         task_map = {
-            "flip": asyncio.create_task(self.scrape_flipkart_live(scrape_query, min_bound=wide_min, max_bound=wide_max)) if dest == "IN" else None,
-            "amz": asyncio.create_task(self.scrape_amazon_live(scrape_query, dest_country=dest, min_bound=wide_min, max_bound=wide_max)),
-            "stealth": asyncio.create_task(self.search_open_web_stealth(scrape_query, dest_country=dest, min_bound=wide_min, max_bound=wide_max))
+            "flip": spawn_isolated_task(self.scrape_flipkart_live(scrape_query, min_bound=wide_min, max_bound=wide_max)) if dest == "IN" else None,
+            "amz": spawn_isolated_task(self.scrape_amazon_live(scrape_query, dest_country=dest, min_bound=wide_min, max_bound=wide_max)),
+            "stealth": spawn_isolated_task(self.search_open_web_stealth(scrape_query, dest_country=dest, min_bound=wide_min, max_bound=wide_max)),
         }
 
         active_tasks = [t for t in task_map.values() if t is not None]
-        done, pending = await asyncio.wait(active_tasks, timeout=2.2)
+        # Stay strictly under Coordinator's 2.0s circuit-breaker SLA so partial fast results aren't discarded
+        done, pending = await asyncio.wait(active_tasks, timeout=1.15)
         for p in pending:
             p.cancel()
         if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=0.15)
+            except asyncio.TimeoutError:
+                pass
 
         flip_items = []
         if task_map["flip"] and task_map["flip"] in done:

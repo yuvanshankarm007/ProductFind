@@ -20,6 +20,13 @@ from pydantic import BaseModel, Field
 from PIL import Image, ImageStat
 import httpx
 
+from backend.core.sentry_tracing import (
+    chat_span,
+    record_gemini_response,
+    record_openai_response,
+    record_span_http_failure,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -367,50 +374,72 @@ class VisualSearchEngine:
             with httpx.Client(timeout=httpx.Timeout(4.0)) as client:
                 if gemini_key:
                     model = os.getenv("GEMINI_VISION_MODEL", "gemini-2.5-flash")
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
-                    payload = {
-                        "contents": [
-                            {
-                                "parts": [
-                                    {"text": prompt},
-                                    {"inline_data": {"mime_type": safe_mime, "data": b64}},
-                                ]
-                            }
-                        ],
-                        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
-                    }
-                    resp = client.post(url, json=payload)
-                    if resp.status_code == 200:
-                        txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                        parsed = json.loads(txt)
-                        if isinstance(parsed, dict) and parsed.get("query"):
-                            return self._normalize_vlm_payload(parsed, "vlm_gemini")
+                    with chat_span(
+                        "google_genai",
+                        model,
+                        agent_name="VisualSearchEngine",
+                        input_messages=[{"role": "user", "content": prompt}],
+                        temperature=0.1,
+                    ) as c_span:
+                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+                        payload = {
+                            "contents": [
+                                {
+                                    "parts": [
+                                        {"text": prompt},
+                                        {"inline_data": {"mime_type": safe_mime, "data": b64}},
+                                    ]
+                                }
+                            ],
+                            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+                        }
+                        resp = client.post(url, json=payload)
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            txt = data["candidates"][0]["content"]["parts"][0]["text"]
+                            record_gemini_response(c_span, data, txt, model)
+                            parsed = json.loads(txt)
+                            if isinstance(parsed, dict) and parsed.get("query"):
+                                return self._normalize_vlm_payload(parsed, "vlm_gemini")
+                        else:
+                            record_span_http_failure(c_span, resp.status_code, resp.text)
 
                 if openai_key:
                     model = os.getenv("OPENAI_VISION_MODEL", "gpt-4o-mini")
-                    resp = client.post(
-                        "https://api.openai.com/v1/chat/completions",
-                        headers={"Authorization": f"Bearer {openai_key}"},
-                        json={
-                            "model": model,
-                            "response_format": {"type": "json_object"},
-                            "temperature": 0.1,
-                            "messages": [
-                                {
-                                    "role": "user",
-                                    "content": [
-                                        {"type": "text", "text": prompt},
-                                        {"type": "image_url", "image_url": {"url": f"data:{safe_mime};base64,{b64}"}},
-                                    ],
-                                }
-                            ],
-                        },
-                    )
-                    if resp.status_code == 200:
-                        txt = resp.json()["choices"][0]["message"]["content"]
-                        parsed = json.loads(txt)
-                        if isinstance(parsed, dict) and parsed.get("query"):
-                            return self._normalize_vlm_payload(parsed, "vlm_openai")
+                    with chat_span(
+                        "openai",
+                        model,
+                        agent_name="VisualSearchEngine",
+                        input_messages=[{"role": "user", "content": prompt}],
+                        temperature=0.1,
+                    ) as c_span:
+                        resp = client.post(
+                            "https://api.openai.com/v1/chat/completions",
+                            headers={"Authorization": f"Bearer {openai_key}"},
+                            json={
+                                "model": model,
+                                "response_format": {"type": "json_object"},
+                                "temperature": 0.1,
+                                "messages": [
+                                    {
+                                        "role": "user",
+                                        "content": [
+                                            {"type": "text", "text": prompt},
+                                            {"type": "image_url", "image_url": {"url": f"data:{safe_mime};base64,{b64}"}},
+                                        ],
+                                    }
+                                ],
+                            },
+                        )
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            txt = data["choices"][0]["message"]["content"]
+                            record_openai_response(c_span, data, txt, model)
+                            parsed = json.loads(txt)
+                            if isinstance(parsed, dict) and parsed.get("query"):
+                                return self._normalize_vlm_payload(parsed, "vlm_openai")
+                        else:
+                            record_span_http_failure(c_span, resp.status_code, resp.text)
         except Exception as exc:
             logger.debug("Vision LLM classification skipped cleanly: %s", exc)
         return None

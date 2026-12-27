@@ -8,11 +8,15 @@ import asyncio
 import json
 from typing import Any, Dict, List, Optional
 
+import sentry_sdk
+from sentry_sdk.consts import OP, SPANDATA
+
 from backend.core.reddit_consensus import reddit_consensus_engine
 from backend.core.bifl_index import bifl_index_engine
 from backend.core.review_authenticity import review_authenticity_engine
 from backend.core.link_verifier import verify_url_live
 from backend.core.dispute_assistant import DisputeFilingRequest, dispute_service
+from backend.core.sentry_tracing import tool_span, record_tool_result, mark_span_error, set_span_attr
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
@@ -203,34 +207,58 @@ async def handle_mcp_jsonrpc(payload: Dict[str, Any]) -> Dict[str, Any]:
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
 
     if method == "tools/call":
-        tool_name = params.get("name")
-        arguments = params.get("arguments") or {}
-        try:
-            structured = await _call_tool_async(str(tool_name), dict(arguments))
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": json.dumps(structured, indent=2)}],
-                    "structuredContent": structured,
-                    "isError": False,
-                },
-            }
-        except KeyError as exc:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32601, "message": str(exc)},
-            }
-        except Exception as exc:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": f"Error executing {tool_name}: {exc}"}],
-                    "isError": True,
-                },
-            }
+        tool_name = str(params.get("name") or "")
+        arguments = dict(params.get("arguments") or {})
+        mcp_attrs: Dict[str, Any] = {
+            "sentry.op": OP.MCP_SERVER,
+            "sentry.origin": "manual.ai.mcp",
+            SPANDATA.MCP_METHOD_NAME: "tools/call",
+            SPANDATA.MCP_TOOL_NAME: tool_name,
+            SPANDATA.MCP_TRANSPORT: "streamable-http-jsonrpc",
+        }
+        if req_id is not None:
+            mcp_attrs[SPANDATA.MCP_REQUEST_ID] = str(req_id)
+
+        with sentry_sdk.start_span(name=f"mcp tools/call {tool_name}", attributes=mcp_attrs) as mcp_span:
+            try:
+                with tool_span(
+                    tool_name,
+                    agent_name="ProductFindMCPServer",
+                    arguments=arguments,
+                    mcp_method="tools/call",
+                ) as t_span:
+                    structured = await _call_tool_async(tool_name, arguments)
+                    record_tool_result(t_span, structured, is_error=False)
+                set_span_attr(mcp_span, SPANDATA.MCP_TOOL_RESULT_IS_ERROR, False)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(structured, indent=2)}],
+                        "structuredContent": structured,
+                        "isError": False,
+                    },
+                }
+            except KeyError as exc:
+                mark_span_error(mcp_span, exc)
+                set_span_attr(mcp_span, SPANDATA.MCP_TOOL_RESULT_IS_ERROR, True)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": str(exc)},
+                }
+            except Exception as exc:
+                mark_span_error(mcp_span, exc)
+                set_span_attr(mcp_span, SPANDATA.MCP_TOOL_RESULT_IS_ERROR, True)
+                sentry_sdk.capture_exception(exc)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": f"Error executing {tool_name}: {exc}"}],
+                        "isError": True,
+                    },
+                }
 
     return {
         "jsonrpc": "2.0",

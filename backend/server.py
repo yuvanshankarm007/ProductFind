@@ -33,6 +33,7 @@ from typing import Optional, Dict, Any, List
 from contextlib import asynccontextmanager
 
 from .core.bus import EventBus
+from .core.sentry_tracing import init_sentry, bind_conversation
 from .coordinator import SentinelCoordinator
 from .paypal_service import PayPalService, PayPalEvidenceSentinel
 from .agents.fx_service import BASE_RATES_USD, CURRENCY_SYMBOLS
@@ -129,6 +130,7 @@ async def _watchdog_background_loop(interval_s: float = 180.0):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _relay_server, _watchdog_task
+    init_sentry()
     port = int(os.getenv("PORT", 8000))
     _relay_server = await run_ipv6_relay(port)
     _watchdog_task = asyncio.create_task(_watchdog_background_loop())
@@ -486,6 +488,8 @@ async def api_search(req: SearchRequest):
         trust_tolerance=req.trust_tolerance if req.trust_tolerance is not None else 0.7,
     )
     # Session-isolated clear: does NOT wipe other concurrent active sessions!
+    session_id = req.session_id or "web-sess"
+    bind_conversation(session_id)
     global_bus.clear(session_id=req.session_id)
 
     state = await coordinator.execute_search(
@@ -494,7 +498,7 @@ async def api_search(req: SearchRequest):
         country=req.country or "US",
         currency=req.currency or "USD",
         preferred_payment=req.preferred_payment or "all",
-        session_id=req.session_id or "web-sess",
+        session_id=session_id,
         risk_prefs=risk_prefs,
         mode=req.mode or "single",
         items_list=req.items_list,
@@ -704,11 +708,13 @@ async def api_chat_post(req: ChatRequest):
     """
     if not req.message or not req.message.strip():
         raise HTTPException(status_code=400, detail="Chat message cannot be empty.")
-    
+
+    bind_conversation(req.session_id)
     response = SentinelConciergeBot.answer_query(
         query=req.message.strip(),
         active_product=req.active_query,
-        state_context=req.context_data
+        state_context=req.context_data,
+        session_id=req.session_id,
     )
     return response
 

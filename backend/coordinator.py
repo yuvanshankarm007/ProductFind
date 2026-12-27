@@ -40,9 +40,21 @@ from .core.reddit_consensus import reddit_consensus_engine
 from .core.review_authenticity import review_authenticity_engine
 from .core.bifl_index import bifl_index_engine
 from .core.savings_ledger import savings_ledger
+from .core.sentry_tracing import (
+    agent_span,
+    tool_span,
+    handoff_span,
+    mark_span_error,
+    record_tool_result,
+    set_span_attr,
+    set_span_messages,
+    spawn_isolated_task,
+)
+import sentry_sdk
+from sentry_sdk.consts import SPANDATA
 
-# Circuit-breaker timeout (seconds) for ultra-fast 3-4s search SLAs
-_SCOUT_TIMEOUT = 1.65
+# Circuit-breaker timeout (seconds) aligned above web_scout_engine's 1.15s scrape budget
+_SCOUT_TIMEOUT = 2.0
 
 
 def is_bundle_or_workflow_query(query: str, mode: Optional[str] = None, items_list: Optional[List[str]] = None) -> bool:
@@ -119,23 +131,41 @@ class SentinelCoordinator:
                 )
 
             # Bounded non-blocking wait; if started before scouts, tasks are typically already done!
-            pending = {t for t in (t_cons, t_bifl) if not t.done()}
-            if pending:
-                await asyncio.wait(pending, timeout=0.05)
-                for t in pending:
-                    if not t.done():
-                        t.cancel()
+            with tool_span(
+                "finalize_consumer_proof",
+                agent_name="SentinelCoordinator",
+                arguments={"query": proof_query, "top_merchant": top_merchant, "wait_timeout_s": 0.45},
+            ) as proof_span:
+                pending = {t for t in (t_cons, t_bifl) if not t.done()}
+                cancelled_count = 0
+                if pending:
+                    await asyncio.wait(pending, timeout=0.45)
+                    for t in pending:
+                        if not t.done():
+                            t.cancel()
+                            cancelled_count += 1
+                set_span_attr(proof_span, "sentinel.prefetch_cancelled_count", cancelled_count)
+                set_span_attr(proof_span, "sentinel.prefetch_timeout_s", 0.45)
 
-            consensus_res = (
-                t_cons.result()
-                if (t_cons.done() and not t_cons.cancelled() and t_cons.exception() is None)
-                else reddit_consensus_engine.get_consensus(proof_query)
-            )
-            bifl_res = (
-                t_bifl.result()
-                if (t_bifl.done() and not t_bifl.cancelled() and t_bifl.exception() is None)
-                else bifl_index_engine.evaluate_longevity(proof_query)
-            )
+                consensus_res = (
+                    t_cons.result()
+                    if (t_cons.done() and not t_cons.cancelled() and t_cons.exception() is None)
+                    else reddit_consensus_engine.get_consensus(proof_query)
+                )
+                bifl_res = (
+                    t_bifl.result()
+                    if (t_bifl.done() and not t_bifl.cancelled() and t_bifl.exception() is None)
+                    else bifl_index_engine.evaluate_longevity(proof_query)
+                )
+                set_span_attr(proof_span, "sentinel.consensus_source_mode", consensus_res.source_mode)
+                record_tool_result(
+                    proof_span,
+                    {
+                        "consensus_source_mode": consensus_res.source_mode,
+                        "prefetch_cancelled_count": cancelled_count,
+                        "bifl_score": bifl_res.ifixit_score,
+                    },
+                )
 
             state.reddit_consensus = consensus_res.model_dump()
             state.bifl_metrics = bifl_res.model_dump()
@@ -169,13 +199,13 @@ class SentinelCoordinator:
                         "bifl": bifl_res.model_dump(),
                     },
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            sentry_sdk.capture_exception(exc)
 
         try:
             savings_ledger.record_search(state)
-        except Exception:
-            pass
+        except Exception as exc:
+            sentry_sdk.capture_exception(exc)
 
     async def _run_scouts_with_circuit_breaker(
         self,
@@ -196,49 +226,65 @@ class SentinelCoordinator:
         active_scouts = scouts or self.scouts
         active_bus = bus or self.bus
 
-        scout_task = asyncio.create_task(
-            active_scouts.search(
-                query=query,
-                destination_country=destination_country,
-                language=language,
-                raw_query=raw_query,
+        with agent_span(
+            "Tier1ScoutSwarm",
+            input_messages=[{"role": "user", "content": query}],
+            extra_data={"sentinel.country": destination_country, "sentinel.timeout_s": _SCOUT_TIMEOUT},
+        ) as scout_span:
+            scout_task = asyncio.create_task(
+                active_scouts.search(
+                    query=query,
+                    destination_country=destination_country,
+                    language=language,
+                    raw_query=raw_query,
+                )
             )
-        )
-        done, _ = await asyncio.wait({scout_task}, timeout=_SCOUT_TIMEOUT)
-        if scout_task in done:
-            try:
-                return scout_task.result()
-            except Exception as exc:
+            done, _ = await asyncio.wait({scout_task}, timeout=_SCOUT_TIMEOUT)
+            if scout_task in done:
+                try:
+                    listings = scout_task.result()
+                    set_span_attr(scout_span, "sentinel.circuit_breaker_tripped", False)
+                    set_span_attr(scout_span, "sentinel.listings_count", len(listings))
+                    return listings
+                except Exception as exc:
+                    mark_span_error(scout_span, exc)
+                    set_span_attr(scout_span, "sentinel.circuit_breaker_tripped", True)
+                    set_span_attr(scout_span, "sentinel.fallback_reason", repr(exc))
+                    await active_bus.emit(
+                        source="CircuitBreaker",
+                        target="Coordinator",
+                        event_type="CIRCUIT_BREAKER",
+                        content=f"Scout error: {exc!r} — activating synthetic fallback listings.",
+                    )
+            else:
+                scout_task.cancel()
+                mark_span_error(scout_span, detail=f"deadline_exceeded>{_SCOUT_TIMEOUT}s")
+                set_span_attr(scout_span, "sentinel.circuit_breaker_tripped", True)
+                set_span_attr(scout_span, "sentinel.fallback_reason", f"timeout>{_SCOUT_TIMEOUT}s")
                 await active_bus.emit(
                     source="CircuitBreaker",
                     target="Coordinator",
                     event_type="CIRCUIT_BREAKER",
-                    content=f"Scout error: {exc!r} — activating synthetic fallback listings.",
+                    content=(
+                        f"Scout timeout after {_SCOUT_TIMEOUT}s — "
+                        "activating synthetic fallback listings (is_mock=True)."
+                    ),
                 )
-        else:
-            scout_task.cancel()
-            await active_bus.emit(
-                source="CircuitBreaker",
-                target="Coordinator",
-                event_type="CIRCUIT_BREAKER",
-                content=(
-                    f"Scout timeout after {_SCOUT_TIMEOUT}s — "
-                    "activating synthetic fallback listings (is_mock=True)."
-                ),
-            )
 
-        # Fallback: re-run with the scout's instant cached semantic data path
-        try:
-            listings = await active_scouts.search(
-                query=query,
-                destination_country=destination_country,
-                language=language,
-                force_fallback=True,
-                raw_query=raw_query,
-            )
-            return listings
-        except Exception:
-            return []
+            # Fallback: re-run with the scout's instant cached semantic data path
+            with handoff_span("CircuitBreaker", "Tier1ScoutSwarmFallback", reason="Scout SLA timeout or error"):
+                with agent_span("Tier1ScoutSwarmFallback", input_messages=[{"role": "user", "content": query}]):
+                    try:
+                        listings = await active_scouts.search(
+                            query=query,
+                            destination_country=destination_country,
+                            language=language,
+                            force_fallback=True,
+                            raw_query=raw_query,
+                        )
+                        return listings
+                    except Exception:
+                        return []
 
     async def _execute_bundle_arbitrage(
         self,
@@ -252,11 +298,26 @@ class SentinelCoordinator:
     ) -> BlackboardState:
         raw_candidates = get_listings_for_workflow(query, items_list=items_list)
         candidate_items = [ProductListing(**item) for item in raw_candidates]
-        split_result = self.cart_arbitrageur.optimize_cart_split(
-            query=query,
-            candidate_pool=candidate_items,
-            budget_limit=budget_limit
-        )
+        with agent_span(
+            "CartArbitrageurAgent",
+            conversation_id=session_id,
+            input_messages=[{"role": "user", "content": query}],
+            extra_data={"sentinel.candidate_count": len(candidate_items)},
+        ):
+            with tool_span(
+                "optimize_cart_split",
+                agent_name="CartArbitrageurAgent",
+                arguments={"query": query, "candidates": len(candidate_items), "budget_limit": budget_limit},
+            ) as t_span:
+                split_result = self.cart_arbitrageur.optimize_cart_split(
+                    query=query,
+                    candidate_pool=candidate_items,
+                    budget_limit=budget_limit
+                )
+                record_tool_result(
+                    t_span,
+                    {"optimized_total": split_result.optimized_total, "savings_pct": split_result.savings_percentage},
+                )
 
         state = BlackboardState(
             search_query=query,
@@ -611,6 +672,48 @@ class SentinelCoordinator:
         and optional dynamic risk-preference weighting for TCO re-ranking.
         Automatically routes multi-item bundle or bulk queries through combinatorial knapsack arbitrage.
         """
+        with agent_span(
+            "SentinelCoordinator",
+            conversation_id=session_id,
+            input_messages=[{"role": "user", "content": query}],
+            extra_data={"sentinel.country": country, "sentinel.currency": currency, "sentinel.mode": mode or "single"},
+        ) as root_span:
+            state = await self._execute_search_impl(
+                query=query,
+                language=language,
+                country=country,
+                currency=currency,
+                preferred_payment=preferred_payment,
+                session_id=session_id,
+                risk_prefs=risk_prefs,
+                mode=mode,
+                items_list=items_list,
+                budget_limit=budget_limit,
+                wallet_cards=wallet_cards,
+            )
+            top_summary = (
+                f"Synthesized {len(state.final_options)} options; top={state.final_options[0].listing.merchant}"
+                if state.final_options
+                else "Synthesized 0 options"
+            )
+            set_span_attr(root_span, "sentinel.final_options_count", len(state.final_options))
+            set_span_messages(root_span, SPANDATA.GEN_AI_OUTPUT_MESSAGES, [{"role": "assistant", "content": top_summary}])
+            return state
+
+    async def _execute_search_impl(
+        self,
+        query: str,
+        language: str = "en",
+        country: str = "US",
+        currency: str = "USD",
+        preferred_payment: str = "all",
+        session_id: str = "sess-default",
+        risk_prefs: RiskPreferences = None,
+        mode: Optional[str] = "single",
+        items_list: Optional[List[str]] = None,
+        budget_limit: Optional[float] = None,
+        wallet_cards: Optional[List[str]] = None
+    ) -> BlackboardState:
         if risk_prefs is None:
             risk_prefs = RiskPreferences()
 
@@ -699,10 +802,10 @@ class SentinelCoordinator:
             )
         )
 
-        # Launch live Reddit/HN + iFixit enrichment in parallel BEFORE scouts so zero SLA overhead!
+        # Launch live Reddit/HN + iFixit enrichment in parallel BEFORE scouts using isolated Sentry scopes!
         prefetched_proof = (
-            asyncio.create_task(reddit_consensus_engine.analyze_community_consensus_async(clean_query)),
-            asyncio.create_task(bifl_index_engine.evaluate_longevity_async(clean_query)),
+            spawn_isolated_task(reddit_consensus_engine.analyze_community_consensus_async(clean_query)),
+            spawn_isolated_task(bifl_index_engine.evaluate_longevity_async(clean_query)),
         )
 
         # 1. Tier 1: Scout Swarm with circuit-breaker
@@ -805,7 +908,12 @@ class SentinelCoordinator:
             spec_audit = await processors.audit_hardware_specs(listing, query=clean_query)
             return listing.id, listing.merchant, w_analysis, t_rating, cb_analysis, p_eval, spec_audit
 
-        eval_results = await asyncio.gather(*[_evaluate_listing(l) for l in listings])
+        with agent_span(
+            "Tier2ProcessingSwarm",
+            conversation_id=session_id,
+            extra_data={"sentinel.listings_in": len(listings)},
+        ):
+            eval_results = await asyncio.gather(*[_evaluate_listing(l) for l in listings])
 
         warranties: Dict[str, WarrantyAdpAnalysis] = {}
         trust_ratings: Dict[str, MerchantTrustRating] = {}
@@ -831,11 +939,12 @@ class SentinelCoordinator:
             for l in listings
         ]
         best_price = min(converted_prices, default=300.0)
-        price_analysis = self.predictor.analyze_price_history_and_predict(
-            product_title=query,
-            current_best_price=best_price,
-            target_currency=preferences.currency
-        )
+        with agent_span("PricePredictorAgent", conversation_id=session_id):
+            price_analysis = self.predictor.analyze_price_history_and_predict(
+                product_title=query,
+                current_best_price=best_price,
+                target_currency=preferences.currency
+            )
         state.price_analytics = price_analysis
 
         await scoped_bus.emit(
@@ -857,56 +966,59 @@ class SentinelCoordinator:
         for listing in listings:
             # A. Dead Link / 404 Discontinued SKU Challenge
             if getattr(listing, "is_dead_link", False) or getattr(listing, "http_status", 200) in (404, 410) or "404" in str(listing.stock_status):
-                await scoped_bus.emit(
-                    source="ScoutProbeSubAgent",
-                    target="StrategyCompilerSubAgent",
-                    event_type="CHALLENGE",
-                    content=f"DEAD LINK / 404 DISCONTINUED CHALLENGE: Listing [{listing.id}] at '{listing.merchant}' failed HTTP verification (Status: {getattr(listing, 'http_status', 404)} - {listing.stock_status}). Disqualifying from recommendation slots.",
-                    payload={"listing_id": listing.id, "status": getattr(listing, "http_status", 404), "action": "DISQUALIFY"}
-                )
-                await scoped_bus.emit(
-                    source="StrategyCompilerSubAgent",
-                    target="ScoutProbeSubAgent",
-                    event_type="RESOLVED",
-                    content=f"RULE-OUT CONFIRMED: Listing [{listing.id}] ({listing.merchant}) purged from winning candidates. Tagged as 'Expired / 404' in comparison matrix.",
-                    payload={"listing_id": listing.id, "action": "RULED_OUT"}
-                )
+                with handoff_span("ScoutProbeSubAgent", "StrategyCompilerSubAgent", reason=f"Dead link / HTTP {getattr(listing, 'http_status', 404)} on {listing.merchant}"):
+                    await scoped_bus.emit(
+                        source="ScoutProbeSubAgent",
+                        target="StrategyCompilerSubAgent",
+                        event_type="CHALLENGE",
+                        content=f"DEAD LINK / 404 DISCONTINUED CHALLENGE: Listing [{listing.id}] at '{listing.merchant}' failed HTTP verification (Status: {getattr(listing, 'http_status', 404)} - {listing.stock_status}). Disqualifying from recommendation slots.",
+                        payload={"listing_id": listing.id, "status": getattr(listing, "http_status", 404), "action": "DISQUALIFY"}
+                    )
+                    await scoped_bus.emit(
+                        source="StrategyCompilerSubAgent",
+                        target="ScoutProbeSubAgent",
+                        event_type="RESOLVED",
+                        content=f"RULE-OUT CONFIRMED: Listing [{listing.id}] ({listing.merchant}) purged from winning candidates. Tagged as 'Expired / 404' in comparison matrix.",
+                        payload={"listing_id": listing.id, "action": "RULED_OUT"}
+                    )
 
             # B. Stock Depletion Challenge (Refurbished Specialist -> Compiler)
             elif not listing.in_stock or not getattr(listing, "is_available", True) or "Out of Stock" in str(listing.stock_status):
-                await scoped_bus.emit(
-                    source="RefurbishedSpecialistSubAgent",
-                    target="StrategyCompilerSubAgent",
-                    event_type="CHALLENGE",
-                    content=f"STOCK DEPLETION CHALLENGE: Listing [{listing.id}] at '{listing.merchant}' is confirmed {listing.stock_status}. Challenging compiler to disqualify from winning recommendation slots.",
-                    payload={"listing_id": listing.id, "stock_status": listing.stock_status}
-                )
-                await scoped_bus.emit(
-                    source="StrategyCompilerSubAgent",
-                    target="RefurbishedSpecialistSubAgent",
-                    event_type="RESOLVED",
-                    content=f"DISQUALIFICATION CONFIRMED: Listing [{listing.id}] ({listing.merchant}) disqualified from winning strategic tiers ({listing.stock_status}).",
-                    payload={"listing_id": listing.id, "action": "DISQUALIFIED"}
-                )
+                with handoff_span("RefurbishedSpecialistSubAgent", "StrategyCompilerSubAgent", reason=f"Stock depletion on {listing.merchant}"):
+                    await scoped_bus.emit(
+                        source="RefurbishedSpecialistSubAgent",
+                        target="StrategyCompilerSubAgent",
+                        event_type="CHALLENGE",
+                        content=f"STOCK DEPLETION CHALLENGE: Listing [{listing.id}] at '{listing.merchant}' is confirmed {listing.stock_status}. Challenging compiler to disqualify from winning recommendation slots.",
+                        payload={"listing_id": listing.id, "stock_status": listing.stock_status}
+                    )
+                    await scoped_bus.emit(
+                        source="StrategyCompilerSubAgent",
+                        target="RefurbishedSpecialistSubAgent",
+                        event_type="RESOLVED",
+                        content=f"DISQUALIFICATION CONFIRMED: Listing [{listing.id}] ({listing.merchant}) disqualified from winning strategic tiers ({listing.stock_status}).",
+                        payload={"listing_id": listing.id, "action": "DISQUALIFIED"}
+                    )
 
             # C. Price Anomaly Challenge (Price Predictor -> Scout Swarm)
             conv_price = self.fx_svc.convert_amount(listing.base_price, listing.currency, preferences.currency)
             if price_analysis.avg_90d_price > 0 and conv_price > (price_analysis.avg_90d_price * 1.40):
                 delta_pct = ((conv_price - price_analysis.avg_90d_price) / price_analysis.avg_90d_price) * 100
-                await scoped_bus.emit(
-                    source="PricePredictorSubAgent",
-                    target="DomesticScoutSubAgent",
-                    event_type="CHALLENGE",
-                    content=f"PRICE ANOMALY CHALLENGE: Listing [{listing.id}] at '{listing.merchant}' ({self.fx_svc.format_price(conv_price, preferences.currency)}) is +{delta_pct:.0f}% above 90-day moving average. Challenging scout to verify spec differences.",
-                    payload={"listing_id": listing.id, "price": conv_price}
-                )
-                await scoped_bus.emit(
-                    source="DomesticScoutSubAgent",
-                    target="PricePredictorSubAgent",
-                    event_type="RESOLVED",
-                    content=f"Challenge resolved for [{listing.id}]: Verified premium SKU hardware grading & store warranty terms. Documented in comparison matrix.",
-                    payload={"listing_id": listing.id}
-                )
+                with handoff_span("PricePredictorSubAgent", "DomesticScoutSubAgent", reason=f"Price anomaly +{delta_pct:.0f}% vs 90d avg on {listing.merchant}"):
+                    await scoped_bus.emit(
+                        source="PricePredictorSubAgent",
+                        target="DomesticScoutSubAgent",
+                        event_type="CHALLENGE",
+                        content=f"PRICE ANOMALY CHALLENGE: Listing [{listing.id}] at '{listing.merchant}' ({self.fx_svc.format_price(conv_price, preferences.currency)}) is +{delta_pct:.0f}% above 90-day moving average. Challenging scout to verify spec differences.",
+                        payload={"listing_id": listing.id, "price": conv_price}
+                    )
+                    await scoped_bus.emit(
+                        source="DomesticScoutSubAgent",
+                        target="PricePredictorSubAgent",
+                        event_type="RESOLVED",
+                        content=f"Challenge resolved for [{listing.id}]: Verified premium SKU hardware grading & store warranty terms. Documented in comparison matrix.",
+                        payload={"listing_id": listing.id}
+                    )
 
             # D. Cross-Border PayPal Underwriting Challenge (Duty Agent -> PayPal Agent)
             cb = cross_border_evals.get(listing.id)
@@ -936,69 +1048,75 @@ class SentinelCoordinator:
                 exp_ram = spec_audit.get("expected_ram") or "Target RAM"
                 det_chip = spec_audit.get("detected_chip") or "Detected"
                 det_ram = spec_audit.get("detected_ram") or "Detected"
-                
-                await scoped_bus.emit(
-                    source="HardwareSpecAuditorAgent",
-                    target="Coordinator",
-                    event_type="CHALLENGE",
-                    content=(
-                        f"HARDWARE SPEC MISMATCH CHALLENGE: Listing [{listing.id}] ({listing.merchant}) detected with {det_chip}/{det_ram} "
-                        f"instead of required {exp_chip}/{exp_ram}. Challenging Coordinator for canonical URL repair."
-                    ),
-                    payload={"listing_id": listing.id, "expected_chip": exp_chip, "detected_chip": det_chip}
-                )
-                
-                # Coordinator handles the challenge bidirectionally by resolving exact canonical URL
-                canonical_url = resolve_canonical_product_url(
-                    query=clean_query,
-                    merchant_domain=listing.merchant_domain,
-                    dest_country=preferences.country
-                )
-                
-                # Check if canonical_url resolves the mismatch and is not generic category / E002
-                from .agents.tier1_scouts import check_listing_hardware_compatibility
-                is_compatible = check_listing_hardware_compatibility(clean_query, listing.product_title, canonical_url) if canonical_url else False
-                if canonical_url and not is_generic_category_or_homepage(canonical_url) and not is_e002_error_url(canonical_url) and is_compatible:
-                    old_url = listing.listing_url
-                    listing.listing_url = canonical_url
-                    if "apple" in clean_query.lower() and exp_chip in ["M1 Max", "M1 Pro", "M2 Max", "M3 Max"]:
-                        listing.product_title = f"{listing.merchant} - Apple MacBook Pro 16 ({exp_chip} / {exp_ram or '64GB'} / Liquid Retina XDR)"
+
+                with handoff_span(
+                    "HardwareSpecAuditorAgent",
+                    "SentinelCoordinator",
+                    reason=f"Spec mismatch {det_chip}/{det_ram} vs {exp_chip}/{exp_ram} on {listing.merchant}",
+                ):
+                    await scoped_bus.emit(
+                        source="HardwareSpecAuditorAgent",
+                        target="Coordinator",
+                        event_type="CHALLENGE",
+                        content=(
+                            f"HARDWARE SPEC MISMATCH CHALLENGE: Listing [{listing.id}] ({listing.merchant}) detected with {det_chip}/{det_ram} "
+                            f"instead of required {exp_chip}/{exp_ram}. Challenging Coordinator for canonical URL repair."
+                        ),
+                        payload={"listing_id": listing.id, "expected_chip": exp_chip, "detected_chip": det_chip}
+                    )
                     
-                    await scoped_bus.emit(
-                        source="Coordinator",
-                        target="HardwareSpecAuditorAgent",
-                        event_type="RESOLVED",
-                        content=(
-                            f"SPEC_CHALLENGE_RESOLVED: Listing [{listing.id}] ({listing.merchant}) repaired to certified canonical product URL: "
-                            f"{canonical_url}. Resolved chip/RAM mismatch ({det_chip}/{det_ram} -> {exp_chip}/{exp_ram})."
-                        ),
-                        payload={"listing_id": listing.id, "action": "CANONICAL_RESOLVED", "resolved_url": canonical_url, "old_url": old_url}
+                    # Coordinator handles the challenge bidirectionally by resolving exact canonical URL
+                    canonical_url = resolve_canonical_product_url(
+                        query=clean_query,
+                        merchant_domain=listing.merchant_domain,
+                        dest_country=preferences.country
                     )
-                else:
-                    listing.is_available = False
-                    listing.in_stock = False
-                    listing.stock_status = f"Disqualified: Hardware Spec Mismatch ({det_chip} vs {exp_chip})"
-                    await scoped_bus.emit(
-                        source="Coordinator",
-                        target="HardwareSpecAuditorAgent",
-                        event_type="RESOLVED",
-                        content=(
-                            f"SPEC_CHALLENGE_PRUNED: Disqualified listing [{listing.id}] ({listing.merchant}) due to unresolvable hardware mismatch "
-                            f"({det_chip} vs {exp_chip}). Disqualified from recommendation slots."
-                        ),
-                        payload={"listing_id": listing.id, "action": "PRUNED"}
-                    )
+                    
+                    # Check if canonical_url resolves the mismatch and is not generic category / E002
+                    from .agents.tier1_scouts import check_listing_hardware_compatibility
+                    is_compatible = check_listing_hardware_compatibility(clean_query, listing.product_title, canonical_url) if canonical_url else False
+                    if canonical_url and not is_generic_category_or_homepage(canonical_url) and not is_e002_error_url(canonical_url) and is_compatible:
+                        old_url = listing.listing_url
+                        listing.listing_url = canonical_url
+                        if "apple" in clean_query.lower() and exp_chip in ["M1 Max", "M1 Pro", "M2 Max", "M3 Max"]:
+                            listing.product_title = f"{listing.merchant} - Apple MacBook Pro 16 ({exp_chip} / {exp_ram or '64GB'} / Liquid Retina XDR)"
+                        
+                        await scoped_bus.emit(
+                            source="Coordinator",
+                            target="HardwareSpecAuditorAgent",
+                            event_type="RESOLVED",
+                            content=(
+                                f"SPEC_CHALLENGE_RESOLVED: Listing [{listing.id}] ({listing.merchant}) repaired to certified canonical product URL: "
+                                f"{canonical_url}. Resolved chip/RAM mismatch ({det_chip}/{det_ram} -> {exp_chip}/{exp_ram})."
+                            ),
+                            payload={"listing_id": listing.id, "action": "CANONICAL_RESOLVED", "resolved_url": canonical_url, "old_url": old_url}
+                        )
+                    else:
+                        listing.is_available = False
+                        listing.in_stock = False
+                        listing.stock_status = f"Disqualified: Hardware Spec Mismatch ({det_chip} vs {exp_chip})"
+                        await scoped_bus.emit(
+                            source="Coordinator",
+                            target="HardwareSpecAuditorAgent",
+                            event_type="RESOLVED",
+                            content=(
+                                f"SPEC_CHALLENGE_PRUNED: Disqualified listing [{listing.id}] ({listing.merchant}) due to unresolvable hardware mismatch "
+                                f"({det_chip} vs {exp_chip}). Disqualified from recommendation slots."
+                            ),
+                            payload={"listing_id": listing.id, "action": "PRUNED"}
+                        )
 
         # 5. Tier 3: Strategy Compilation with dynamic risk preference weighting
-        final_options, comp_matrix = await compiler.compile_and_curate(
-            listings=listings,
-            warranties=warranties,
-            trust_ratings=trust_ratings,
-            cross_border_evals=cross_border_evals,
-            paypal_evals=paypal_evals,
-            preferences=preferences,
-            risk_prefs=risk_prefs,
-        )
+        with agent_span("Tier3StrategyCompiler", conversation_id=session_id):
+            final_options, comp_matrix = await compiler.compile_and_curate(
+                listings=listings,
+                warranties=warranties,
+                trust_ratings=trust_ratings,
+                cross_border_evals=cross_border_evals,
+                paypal_evals=paypal_evals,
+                preferences=preferences,
+                risk_prefs=risk_prefs,
+            )
 
         # Lifecycle Hook: Pre-Render Final Audit & AgentShield Verification (ECC Pattern)
         final_options = await hooks.pre_render(final_options, query=clean_query, dest_country=preferences.country, constraints=prompt_constraints)
