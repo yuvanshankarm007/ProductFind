@@ -62,12 +62,23 @@ Because ProductFind Sentinel uses custom `asyncio` tiers and raw `httpx` calls i
 
 ## Traces and Screenshots
 
-> *[Paste your screenshots from `yuvan-sf.sentry.io` below]*
+1. **Before Fix — Cross-Nested Swarm & Stacked `3.75s` / `4.06s` Orphan Bleed** ([`f5bb4c2436744ac8bc5853a1e2167d3c`](https://yuvan-sf.sentry.io/explore/traces/trace/f5bb4c2436744ac8bc5853a1e2167d3c))  
+   *36 spans (`2.0.0-baseline`): `CommunityHivemindAgent` nested inside `Tier1ScoutSwarm`, `gen_ai.handoff` triggered fallback, and `POST https://html.duckduckgo.com/html/` (`3.75s`) kept executing past `6s` after `SentinelCoordinator` returned.*
+   ![Before fix waterfall top](https://raw.githubusercontent.com/yuvanshankarm007/ProductFind/main/demo/screenshots/01_before_waterfall_top.jpg)
+   ![Before fix orphan bleed past 6s](https://raw.githubusercontent.com/yuvanshankarm007/ProductFind/main/demo/screenshots/02_before_waterfall_orphan_bleed.jpg)
 
-- **Before vs. After Waterfalls:** [`f5bb4c2436744ac8bc5853a1e2167d3c`](https://yuvan-sf.sentry.io/explore/traces/trace/f5bb4c2436744ac8bc5853a1e2167d3c) vs. [`5fb0a0034c9d4abeb4e50c31f4da4c84`](https://yuvan-sf.sentry.io/explore/traces/trace/5fb0a0034c9d4abeb4e50c31f4da4c84)
-- **AI Agents Dashboard:** `yuvan-sf.sentry.io` → **Dashboards → AI Agents**
-- **Grounded Conversation:** [`grounded-e2e-001`](https://yuvan-sf.sentry.io/explore/conversations/grounded-e2e-001/)
-- **Resolved `429` Issue:** [`PRODUCTFIND-SENTINEL-1`](https://yuvan-sf.sentry.io/issues/PRODUCTFIND-SENTINEL-1)
+2. **After Fix — Parallel Bounded Siblings in `1.68s` with `0` Errors** ([`5fb0a0034c9d4abeb4e50c31f4da4c84`](https://yuvan-sf.sentry.io/explore/traces/trace/5fb0a0034c9d4abeb4e50c31f4da4c84))  
+   *14 spans (`2.0.0-fixed`): `Tier1ScoutSwarm` (`1.22s`) and `CommunityHivemindAgent` (`1.66s`, live Groq `openai/gpt-oss-20b` call in `442.58ms`) run cleanly as siblings under `SentinelCoordinator`.*
+   ![After fix bounded waterfall](https://raw.githubusercontent.com/yuvanshankarm007/ProductFind/main/demo/screenshots/04_after_waterfall_fixed.jpg)
+
+3. **Grounded E2E Conversation & Unified Trace** ([`grounded-e2e-001`](https://yuvan-sf.sentry.io/explore/conversations/grounded-e2e-001/) · [`bd140a30a5f5482cb3947fe04704d5a8`](https://yuvan-sf.sentry.io/explore/traces/trace/bd140a30a5f5482cb3947fe04704d5a8))  
+   *Full transcript + trace (`2.06s`, `17` spans, `2` LLM calls, `768` tokens, `<$0.01`, `0` errors) showing `SentinelConciergeBot` grounded directly in Walmart Marketplace's verified `USD 2,835.53` Risk-Adjusted TCO and `12 months` warranty.*
+   ![Grounded E2E Sentry Conversation](https://raw.githubusercontent.com/yuvanshankarm007/ProductFind/main/demo/screenshots/05_conversations_grounded_e2e.jpg)
+   ![Unified Grounded E2E Trace](https://raw.githubusercontent.com/yuvanshankarm007/ProductFind/main/demo/screenshots/06_unified_grounded_trace.jpg)
+
+4. **Resolved Rate-Limit Issue** ([`PRODUCTFIND-SENTINEL-1`](https://yuvan-sf.sentry.io/issues/PRODUCTFIND-SENTINEL-1))  
+   *Groq `HTTP 429` captured during `invoke_agent ExternalMCPClient`, then resolved via automatic fallback to `qwen/qwen3.8-27b`.*
+   ![Resolved Sentry HTTP 429 Issue](https://raw.githubusercontent.com/yuvanshankarm007/ProductFind/main/demo/screenshots/07_resolved_429_issue.jpg)
 
 ## Bonus
 
